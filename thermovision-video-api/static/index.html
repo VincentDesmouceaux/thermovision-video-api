@@ -475,6 +475,12 @@
           body: fd,
         });
 
+        if (res.status === 429) {
+          runBtn.disabled = false;
+          setStatus('Busy');
+          logsEl.textContent = 'Another video is being processed. Please try again shortly.';
+          return;
+        }
         if (!res.ok) {
           const errText = await res.text();
           logsEl.textContent = 'Upload failed: ' + errText;
@@ -509,77 +515,66 @@
       eventSource = new EventSource('/api/logs/' + jobId);
 
       eventSource.onmessage = (event) => {
-        if (event.data) {
+        if (jobId === currentJobId && event.data) {
           logLine(event.data);
         }
       };
 
       eventSource.addEventListener('done', (event) => {
-        const finalState = event.data;
-        logLine('[ui] processor finished with status: ' + finalState);
-
-        clearPoll();
-
-        if (finalState === 'done') {
-          setStatus('Done ✓');
-          downloadWrapper.style.display = 'inline';
-          downloadLink.href = '/api/download/' + jobId;
-          logLine('[ui] video ready – use the button below to download.');
-        } else {
-          setStatus('Error');
-          logLine('[ui] job failed – check logs above.');
-        }
-
-        if (eventSource) {
-          eventSource.close();
-          eventSource = null;
-        }
-
-        runBtn.disabled = false;
+        finishJob(jobId, event.data);
       });
 
       eventSource.onerror = () => {
-        if (eventSource) {
+        if (jobId === currentJobId && eventSource) {
           eventSource.close();
           eventSource = null;
         }
       };
     }
 
-    async function pollStatus(jobId) {
+    function finishJob(jobId, state, error) {
+      // Le flux SSE et la requête de statut peuvent se terminer ensemble.
+      if (jobId !== currentJobId) return;
+      resetUI();
+      runBtn.disabled = false;
+      if (state === 'done') {
+        setStatus('Done ✓');
+        downloadWrapper.style.display = 'inline';
+        downloadLink.href = '/api/download/' + jobId;
+        logLine('[ui] video ready – use the button below to download.');
+      } else if (state === 'missing') {
+        setStatus('Job unavailable');
+        logLine('[ui] This job is no longer available. Select Run Thermal Pass to retry.');
+      } else {
+        setStatus('Error');
+        logLine('[ui] job failed: ' + (error || 'check logs above'));
+      }
+    }
+
+    function pollStatus(jobId) {
       clearPoll();
-
+      let pending = false;
       pollTimer = setInterval(async () => {
+        if (pending || jobId !== currentJobId) return;
+        pending = true;
         try {
-          const res = await fetch('/api/status/' + jobId);
-
-          if (!res.ok) {
+          const res = await fetch('/api/status/' + jobId, {cache: 'no-store'});
+          if (res.status === 404) {
+            finishJob(jobId, 'missing');
             return;
           }
-
+          if (!res.ok) return;
           const data = await res.json();
-
+          if (jobId !== currentJobId) return;
           if (data.status === 'queued' || data.status === 'running') {
             setStatus(data.status + '…');
-            return;
+          } else if (data.status === 'done' || data.status === 'error') {
+            finishJob(jobId, data.status, data.error);
           }
-
-          if (data.status === 'done') {
-            clearPoll();
-            setStatus('Done ✓');
-            downloadWrapper.style.display = 'inline';
-            downloadLink.href = '/api/download/' + jobId;
-            logLine('[ui] video ready – use the button below to download.');
-            runBtn.disabled = false;
-          } else if (data.status === 'error') {
-            clearPoll();
-            setStatus('Error');
-            logLine('[ui] job failed: ' + (data.error || 'unknown error'));
-            runBtn.disabled = false;
-          }
-
         } catch (e) {
-          logLine('[ui] status poll warning: ' + e);
+          if (jobId === currentJobId) logLine('[ui] status poll warning: ' + e);
+        } finally {
+          pending = false;
         }
       }, 1500);
     }

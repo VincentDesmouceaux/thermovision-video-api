@@ -339,6 +339,64 @@ def temp_to_bgr(tempC: float, ambient: float, maxC: float):
 # Traitement vidéo principal
 # -----------------------------------------------------------
 
+def _open_capture(path):
+    # Les décodeurs parallèles peuvent retenir plusieurs images HD en mémoire.
+    if hasattr(cv2, "CAP_PROP_N_THREADS") and hasattr(cv2, "CAP_FFMPEG"):
+        try:
+            cap = cv2.VideoCapture(path, cv2.CAP_FFMPEG, [cv2.CAP_PROP_N_THREADS, 1])
+            if cap.isOpened():
+                return cap
+            cap.release()
+        except cv2.error:
+            pass
+    return cv2.VideoCapture(path)
+
+
+def _thresholds(heat, args):
+    # Mêmes rangs que le tri complet, avec une seule copie temporaire.
+    values = heat.flatten()
+    low = int(args.pLow * (values.size - 1))
+    high = int(args.pHigh * (values.size - 1))
+    values.partition((low, high))
+    lo, hi = float(values[low]), float(values[high])
+    return lo, (hi if hi > lo else lo + 1e-6)
+
+
+def _overlay_strip(pixels, heat, lo, hi, args):
+    t = np.clip((heat - lo) / (hi - lo), 0.0, 1.0)
+    r, g, b, alpha = build_colormap(t, args.gamma, args.alpha)
+    color = np.stack([b, g, r], axis=2)
+    opacity = alpha[..., None]
+    original = pixels.astype(np.float32) / 255.0
+    mixed = original * (1.0 - opacity) + color * opacity
+    pixels[:] = np.clip(mixed * 255.0, 0, 255).astype(np.uint8)
+
+
+def _process_frame(frame, args):
+    """Conserve la résolution et les percentiles de toute l'image."""
+    height, width = frame.shape[:2]
+    rows = max(1, 65536 // width)
+    heat = np.empty((height, width), dtype=np.float32)
+    for start in range(0, height, rows):
+        band = slice(start, start + rows)
+        heat[band] = heat_score(frame[band])
+
+    # Appliquer le filtre sur l'image entière évite les raccords entre bandes.
+    cv2.blur(heat, (5, 5), dst=heat)
+    lo, hi = _thresholds(heat, args)
+    hotspots = []
+    if args.summary_json is not None or args.preview:
+        hotspots = find_hotspots_from_thr(
+            heat, hi, ambient=args.ambient, maxC=args.maxC, gamma=args.gamma,
+        )
+
+    if not args.no_overlay:
+        for start in range(0, height, rows):
+            band = slice(start, start + rows)
+            _overlay_strip(frame[band], heat[band], lo, hi, args)
+    return hotspots
+
+
 def process_video(args) -> int:
     if not os.path.exists(args.input):
         print(
@@ -347,7 +405,8 @@ def process_video(args) -> int:
         )
         return 3
 
-    cap = cv2.VideoCapture(args.input)
+    cv2.setNumThreads(1)
+    cap = _open_capture(args.input)
     if not cap.isOpened():
         print(
             f"[thermal_processor] ERROR cannot_open_input {args.input}",
@@ -392,62 +451,7 @@ def process_video(args) -> int:
         if not ret:
             break
 
-        # score dynamique frame par frame (aucune accumulation temporelle)
-        score = heat_score(frame)
-
-        # base = score direct
-        base = score
-
-        # flou spatial 5x5 (pour lisser le bruit)
-        heat_used = cv2.blur(base, (5, 5))
-
-        # percentiles sur heat_used
-        flat = heat_used.reshape(-1).astype(np.float32)
-        if flat.size > 0:
-            flat_sorted = np.sort(flat)
-            idx_low = int(args.pLow * (flat_sorted.size - 1))
-            idx_high = int(args.pHigh * (flat_sorted.size - 1))
-            idx_low = max(0, min(idx_low, flat_sorted.size - 1))
-            idx_high = max(0, min(idx_high, flat_sorted.size - 1))
-            p_low_val = float(flat_sorted[idx_low])
-            p_high_val = float(flat_sorted[idx_high])
-        else:
-            p_low_val = 0.0
-            p_high_val = 1.0
-
-        if p_high_val <= p_low_val:
-            p_high_val = p_low_val + 1e-6
-
-        # hotspots (pour summary & preview)
-        hotspots = find_hotspots_from_thr(
-            heat_used,
-            p_high_val,
-            ambient=args.ambient,
-            maxC=args.maxC,
-            gamma=args.gamma,
-        )
-
-        # normalisation [pLow, pHigh] -> [0,1] pour la heatmap
-        t = np.clip(
-            (heat_used - p_low_val) / (p_high_val - p_low_val),
-            0.0,
-            1.0,
-        )
-        r_h, g_h, b_h, alpha = build_colormap(t, args.gamma, args.alpha)
-
-        # frame flottante
-        frame_f = frame.astype(np.float32) / 255.0
-
-        # overlay ou non selon --no-overlay
-        if args.no_overlay:
-            out_frame = frame_f.copy()
-        else:
-            heat_rgb = np.stack([r_h, g_h, b_h], axis=2)  # RGB
-            a = alpha[..., None]  # (H, W, 1)
-            heat_bgr = heat_rgb[:, :, ::-1]  # RGB -> BGR
-            out_frame = frame_f * (1.0 - a) + heat_bgr * a
-
-        out_frame_u8 = np.clip(out_frame * 255.0, 0, 255).astype(np.uint8)
+        hotspots = _process_frame(frame, args)
 
         # preview : dessin des bounding boxes + tempC
         if args.preview and hotspots:
@@ -461,7 +465,7 @@ def process_video(args) -> int:
                 color = temp_to_bgr(tempC, args.ambient, args.maxC)
 
                 cv2.rectangle(
-                    out_frame_u8,
+                    frame,
                     (x, y),
                     (x + w, y + hgt),
                     color,
@@ -471,7 +475,7 @@ def process_video(args) -> int:
                 label = f"{tempC:.1f}°C"
                 label_pos = (x, max(0, y - 5))
                 cv2.putText(
-                    out_frame_u8,
+                    frame,
                     label,
                     label_pos,
                     cv2.FONT_HERSHEY_SIMPLEX,
@@ -481,14 +485,12 @@ def process_video(args) -> int:
                     cv2.LINE_AA,
                 )
 
-        out.write(out_frame_u8)
+        out.write(frame)
+        del frame
 
-        # hotspots (ajout pour summary global, avec temps)
-        for h in hotspots:
-            h2 = dict(h)
-            h2["frameIdx"] = int(frame_idx)
-            h2["tSec"] = float(frame_idx / fps)
-            all_hotspots.append(h2)
+        if args.summary_json is not None:
+            for h in hotspots:
+                all_hotspots.append(dict(h, frameIdx=frame_idx, tSec=frame_idx / fps))
 
         frame_idx += 1
 
@@ -510,6 +512,10 @@ def process_video(args) -> int:
 
     cap.release()
     out.release()
+
+    if frame_idx == 0:
+        print("[thermal_processor] ERROR no_decodable_frames", file=sys.stderr)
+        return 3
 
     duration_sec = frame_idx / fps if fps > 0 else 0.0
 

@@ -36,6 +36,8 @@ app = Flask(__name__, static_folder=STATIC_DIR, static_url_path="/static")
 # et 1 seule replica (sinon sortir JOBS vers Redis/volume).
 JOBS: Dict[str, Dict[str, Any]] = {}
 JOBS_LOCK = threading.Lock()
+# Une seule conversion à la fois, même avec plusieurs threads Gunicorn.
+PROCESSOR_SLOT = threading.BoundedSemaphore(1)
 
 
 def _as_float(value, default: float) -> float:
@@ -57,6 +59,19 @@ def _as_choice(value: Optional[str], allowed: List[str], default: str) -> str:
         return default
     v = str(value).strip().lower()
     return v if v in allowed else default
+
+
+def _run_reserved_job(job_id: str) -> None:
+    try:
+        run_job(job_id)
+    except Exception:
+        app.logger.exception("Video processing failed for %s", job_id)
+        with JOBS_LOCK:
+            JOBS[job_id].update(
+                status="error", error="Processing failed", finished_at=time.time()
+            )
+    finally:
+        PROCESSOR_SLOT.release()
 
 
 def run_job(job_id: str) -> None:
@@ -184,8 +199,6 @@ def upload():
     input_path = os.path.join(DATA_DIR, f"{job_id}_input.mp4")
     output_path = os.path.join(DATA_DIR, f"{job_id}_output.mp4")
 
-    f.save(input_path)
-
     # -----------------------------
     # ✅ Params UI (FormData => request.form)
     # -----------------------------
@@ -216,24 +229,32 @@ def upload():
         "--stat", str(stat),
     ]
 
-    with JOBS_LOCK:
-        JOBS[job_id] = {
-            "id": job_id,
-            "status": "queued",
-            "input_path": input_path,
-            "output_path": output_path,
-            "log": [
-                f"[api] params pLow={p_low:.2f} pHigh={p_high:.2f} gamma={gamma:.2f} alpha={alpha:.2f} stat={stat}"
-            ],
-            "error": None,
-            "cli_args": cli_args,
-            "created_at": time.time(),
-            "started_at": None,
-            "finished_at": None,
-        }
+    if not PROCESSOR_SLOT.acquire(blocking=False):
+        return jsonify({"error": "Another video is processing. Try again shortly."}), 429
 
-    t = threading.Thread(target=run_job, args=(job_id,), daemon=True)
-    t.start()
+    try:
+        f.save(input_path)
+        with JOBS_LOCK:
+            JOBS[job_id] = {
+                "id": job_id,
+                "status": "queued",
+                "input_path": input_path,
+                "output_path": output_path,
+                "log": [
+                    f"[api] params pLow={p_low:.2f} pHigh={p_high:.2f} gamma={gamma:.2f} alpha={alpha:.2f} stat={stat}"
+                ],
+                "error": None,
+                "cli_args": cli_args,
+                "created_at": time.time(),
+                "started_at": None,
+                "finished_at": None,
+            }
+        threading.Thread(target=_run_reserved_job, args=(job_id,), daemon=True).start()
+    except Exception:
+        PROCESSOR_SLOT.release()
+        with JOBS_LOCK:
+            JOBS.pop(job_id, None)
+        raise
 
     return jsonify({"jobId": job_id})
 
