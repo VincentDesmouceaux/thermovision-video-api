@@ -1,5 +1,5 @@
 ndiff==7.96
-wheel==0.45.1
+wheel==0.48.0
 Flask==3.0.3
 gunicorn==20.1.0
 paramiko==3.4.0
